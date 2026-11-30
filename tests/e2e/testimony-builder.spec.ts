@@ -1,41 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { expect, test, type Page } from "@playwright/test";
-import { Client } from "pg";
-
-const databaseUrl =
-  process.env.E2E_DATABASE_URL ||
-  process.env.DATABASE_URL ||
-  `postgresql://${process.env.USER || "postgres"}@localhost:5432/abide_e2e`;
-const appTimeZone = process.env.APP_TIME_ZONE || "Europe/London";
-const e2eUsername = process.env.ABIDE_AUTH_USERNAME || "abide-e2e";
-const e2ePassword = process.env.ABIDE_AUTH_PASSWORD || "abide-e2e-password";
-
-function dateKey(date = new Date()) {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: appTimeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(date);
-  const values = Object.fromEntries(
-    parts
-      .filter((part) => part.type !== "literal")
-      .map((part) => [part.type, part.value]),
-  );
-
-  return `${values.year}-${values.month}-${values.day}`;
-}
-
-async function withDatabase<T>(callback: (client: Client) => Promise<T>) {
-  const client = new Client({ connectionString: databaseUrl });
-  await client.connect();
-
-  try {
-    return await callback(client);
-  } finally {
-    await client.end();
-  }
-}
+import { expect, test } from "@playwright/test";
+import { MAX_TESTIMONY_SOURCES } from "../../lib/testimony";
+import { seedReflection, signIn, withDatabase } from "./fixtures";
 
 async function resetJournal() {
   await withDatabase((client) =>
@@ -45,45 +10,6 @@ async function resetJournal() {
   );
 }
 
-async function signIn(page: Page, next = "/") {
-  await page.goto(`/login?next=${encodeURIComponent(next)}`);
-  await page.locator('input[name="username"]').fill(e2eUsername);
-  await page.locator('input[name="password"]').fill(e2ePassword);
-  await page.getByRole("button", { name: "Open journal" }).click();
-  await expect(page).toHaveURL(next);
-}
-
-async function seedTodayReflection() {
-  const id = randomUUID();
-
-  await withDatabase((client) =>
-    client.query(
-      `
-        INSERT INTO "FruitReflection" (
-          "id",
-          "reflectionDate",
-          "journalText",
-          "fruits",
-          "scriptureRef",
-          "lessonLearned",
-          "createdAt",
-          "updatedAt"
-        )
-        VALUES ($1, $2, $3, ARRAY['LOVE', 'PEACE']::"Fruit"[], $4, $5, now(), now())
-      `,
-      [
-        id,
-        dateKey(),
-        "I noticed love and peace in a hard conversation today.",
-        "Galatians 5:22-23",
-        "God is teaching me to listen before I answer.",
-      ],
-    ),
-  );
-
-  return id;
-}
-
 test.beforeEach(async () => {
   await resetJournal();
 });
@@ -91,7 +17,7 @@ test.beforeEach(async () => {
 test("gathers reflections into an editable private draft", async ({
   page,
 }) => {
-  await seedTodayReflection();
+  const sourceId = await seedReflection();
   await signIn(page, "/testimonies/new");
 
   await page.locator('input[name="reflectionIds"]').first().check();
@@ -114,6 +40,12 @@ test("gathers reflections into an editable private draft", async ({
     page.getByRole("link", { name: /God is teaching me to listen/ }),
   ).toBeVisible();
 
+  const title = page.locator('input[name="title"]');
+  await title.fill(" ");
+  await page.getByRole("button", { name: "Save draft" }).click();
+  await expect(page.getByText("Give this draft a title.")).toBeVisible();
+  await expect(title).toHaveValue(" ");
+
   await page.locator('input[name="title"]').fill("A story of listening");
   await page
     .locator('textarea[name="body"]')
@@ -124,6 +56,16 @@ test("gathers reflections into an editable private draft", async ({
   await expect(
     page.getByRole("heading", { name: "A story of listening" }),
   ).toBeVisible();
+  await expect(page.locator('textarea[name="body"]')).toHaveValue(
+    "In my own words: listening became a form of love.",
+  );
+
+  await withDatabase((client) =>
+    client.query('DELETE FROM "FruitReflection" WHERE "id" = $1', [sourceId]),
+  );
+  await page.reload();
+  await expect(page.getByText(/One linked reflection has been removed/)).toBeVisible();
+  await expect(page.getByRole("heading", { name: "A story of listening" })).toBeVisible();
   await expect(page.locator('textarea[name="body"]')).toHaveValue(
     "In my own words: listening became a form of love.",
   );
@@ -145,7 +87,7 @@ test.describe("without client-side JavaScript", () => {
   test("gathers a draft through the progressive-enhancement form", async ({
     page,
   }) => {
-    await seedTodayReflection();
+    await seedReflection();
     await signIn(page, "/testimonies/new");
 
     await page.locator('input[name="reflectionIds"]').first().check();
@@ -160,4 +102,26 @@ test.describe("without client-side JavaScript", () => {
       /God is teaching me to listen before I answer/,
     );
   });
+});
+
+test("shows an empty source list and rejects out-of-bounds selections", async ({ page }) => {
+  await signIn(page, "/testimonies/new");
+  await expect(page.getByText("There are no reflections to gather yet.")).toBeVisible();
+  const gather = page.getByRole("button", { name: "Gather into a draft" });
+  await expect(gather).toHaveCount(0);
+
+  for (let day = 1; day <= MAX_TESTIMONY_SOURCES + 1; day++) {
+    await seedReflection({ date: `2024-01-${String(day).padStart(2, "0")}` });
+  }
+  await page.reload();
+  await gather.click();
+  await expect(page.getByText("Choose at least one reflection to gather into this draft.")).toBeVisible();
+  const choices = page.locator('input[name="reflectionIds"]');
+  await expect(choices).toHaveCount(MAX_TESTIMONY_SOURCES + 1);
+  for (const choice of await choices.all()) {
+    await choice.check();
+  }
+  await gather.click();
+  await expect(page.getByText(/Keep this draft to \d+ reflections or fewer/)).toBeVisible();
+  await expect(page).toHaveURL("/testimonies/new");
 });
