@@ -1,6 +1,6 @@
 import "server-only";
 
-import webpush from "web-push";
+import { sendNotification } from "web-push";
 
 export type PushConfig = {
   publicKey: string;
@@ -41,29 +41,17 @@ export function getPushPublicKey() {
   return getPushConfig()?.publicKey ?? null;
 }
 
-function configureWebPush() {
-  const config = getPushConfig();
-
-  if (!config) return null;
-
-  webpush.setVapidDetails(
-    config.subject,
-    config.publicKey,
-    config.privateKey,
-  );
-
-  return config;
-}
-
 export async function sendPushNotification(
   subscription: StoredPushSubscription,
   payload: unknown,
 ) {
-  if (!configureWebPush()) {
+  const config = getPushConfig();
+
+  if (!config) {
     throw new Error("Push notifications are not configured.");
   }
 
-  await webpush.sendNotification(
+  await sendNotification(
     {
       endpoint: subscription.endpoint,
       keys: {
@@ -75,6 +63,11 @@ export async function sendPushNotification(
     {
       TTL: 60 * 60 * 12,
       urgency: "normal",
+      vapidDetails: {
+        subject: config.subject,
+        publicKey: config.publicKey,
+        privateKey: config.privateKey,
+      },
     },
   );
 }
