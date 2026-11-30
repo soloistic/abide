@@ -1,30 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { Client } from "pg";
-
-const databaseUrl =
-  process.env.E2E_DATABASE_URL ||
-  process.env.DATABASE_URL ||
-  `postgresql://${process.env.USER || "postgres"}@localhost:5432/abide_e2e`;
-const appTimeZone = process.env.APP_TIME_ZONE || "Europe/London";
-const e2eUsername = process.env.ABIDE_AUTH_USERNAME || "abide-e2e";
-const e2ePassword = process.env.ABIDE_AUTH_PASSWORD || "abide-e2e-password";
-
-function dateKey(date = new Date()) {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: appTimeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(date);
-  const values = Object.fromEntries(
-    parts
-      .filter((part) => part.type !== "literal")
-      .map((part) => [part.type, part.value]),
-  );
-
-  return `${values.year}-${values.month}-${values.day}`;
-}
+import { dateKey, seedReflection, signIn, withDatabase } from "./fixtures";
 
 function monthLabel(date = new Date()) {
   return new Intl.DateTimeFormat("en-GB", {
@@ -34,58 +9,8 @@ function monthLabel(date = new Date()) {
   }).format(new Date(`${dateKey(date)}T00:00:00.000Z`));
 }
 
-async function withDatabase<T>(callback: (client: Client) => Promise<T>) {
-  const client = new Client({ connectionString: databaseUrl });
-  await client.connect();
-
-  try {
-    return await callback(client);
-  } finally {
-    await client.end();
-  }
-}
-
 async function resetReflections() {
   await withDatabase((client) => client.query('DELETE FROM "FruitReflection"'));
-}
-
-async function signIn(page: Page, next = "/") {
-  await page.goto(`/login?next=${encodeURIComponent(next)}`);
-  await page.locator('input[name="username"]').fill(e2eUsername);
-  await page.locator('input[name="password"]').fill(e2ePassword);
-  await page.getByRole("button", { name: "Open journal" }).click();
-  await expect(page).toHaveURL(next);
-}
-
-async function seedTodayReflection() {
-  const id = randomUUID();
-
-  await withDatabase((client) =>
-    client.query(
-      `
-        INSERT INTO "FruitReflection" (
-          "id",
-          "reflectionDate",
-          "journalText",
-          "fruits",
-          "scriptureRef",
-          "lessonLearned",
-          "createdAt",
-          "updatedAt"
-        )
-        VALUES ($1, $2, $3, ARRAY['LOVE', 'PEACE']::"Fruit"[], $4, $5, now(), now())
-      `,
-      [
-        id,
-        dateKey(),
-        "A duplicate reflection was already saved for this calendar day.",
-        "Galatians 5:22-23",
-        "God is teaching me to receive the day with peace.",
-      ],
-    ),
-  );
-
-  return id;
 }
 
 async function fillReflectionForm(
@@ -155,7 +80,7 @@ test("covers the reflection lifecycle across routes and server actions", async (
     page.getByText("Share a little about what God is teaching you."),
   ).toBeVisible();
 
-  await seedTodayReflection();
+  await seedReflection();
   await fillReflectionForm(page, {
     journalText: "I noticed love and peace in a hard conversation today.",
     scriptureRef: "Galatians 5:22-23",
@@ -205,6 +130,14 @@ test("covers the reflection lifecycle across routes and server actions", async (
   await page
     .locator('textarea[name="lessonLearned"]')
     .fill("God is teaching me to listen with patience before I answer.");
+  const journal = page.locator('textarea[name="journalText"]');
+  const editedJournal = await journal.inputValue();
+  await journal.evaluate((field) => field.removeAttribute("minlength"));
+  await journal.fill("Brief");
+  await page.getByRole("button", { name: "Update reflection" }).click();
+  await expect(page.getByText("Write a little more about what happened today.")).toBeVisible();
+  await expect(journal).toHaveValue("Brief");
+  await journal.fill(editedJournal);
   await page.getByRole("button", { name: "Update reflection" }).click();
 
   await expect(page).toHaveURL(detailUrl);
@@ -255,6 +188,7 @@ test.describe("without client-side JavaScript", () => {
       journalText: "Peace was present while I made room to listen today.",
       lessonLearned: "God is teaching me to stay attentive in ordinary moments.",
     });
+    await page.locator('select[name="focusFruit"]').selectOption("PEACE");
     await page.getByRole("button", { name: "Save today’s reflection" }).click();
 
     await expect(page).toHaveURL(/\/reflections\/(?!new$)[^/]+$/);
@@ -262,6 +196,7 @@ test.describe("without client-side JavaScript", () => {
       page.getByRole("heading", { name: "A moment of growth." }),
     ).toBeVisible();
     await expect(page.getByText("Peace was present")).toBeVisible();
+    await expect(page.getByText("Guided by a focus on Peace")).toBeVisible();
 
     await page.getByRole("link", { name: "Delete reflection" }).click();
     await expect(
@@ -276,4 +211,27 @@ test.describe("without client-side JavaScript", () => {
       page.getByRole("heading", { name: "Your reflection is still open." }),
     ).toBeVisible();
   });
+});
+
+test("shows focus prompts and saves and clears a guided focus", async ({ page }) => {
+  await signIn(page, "/reflections/new");
+  const focus = page.locator('select[name="focusFruit"]');
+  await focus.selectOption("PEACE");
+  await expect(page.getByText("Prompts for Peace")).toBeVisible();
+  await fillReflectionForm(page, {
+    journalText: "Peace was present while I made room to listen today.",
+    lessonLearned: "I learned to stay attentive in ordinary moments.",
+  });
+  await page.getByRole("button", { name: "Save today’s reflection" }).click();
+  const guidedBy = page.getByText("Guided by a focus on Peace");
+  await expect(guidedBy).toBeVisible();
+
+  const detailUrl = page.url();
+  await page.getByRole("link", { name: "Edit reflection" }).click();
+  await expect(focus).toHaveValue("PEACE");
+  await expect(page.getByText("Prompts for Peace")).toBeVisible();
+  await focus.selectOption("");
+  await page.getByRole("button", { name: "Update reflection" }).click();
+  await expect(page).toHaveURL(detailUrl);
+  await expect(guidedBy).toHaveCount(0);
 });
